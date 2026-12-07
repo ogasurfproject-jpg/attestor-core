@@ -64,23 +64,29 @@ WORKDIR /app
 # so we need the source tree, not just lib/.
 COPY --from=builder /app /app
 
+# Fork change: ENCLAVE_MODE is fixed to "true" in the image and can no
+# longer be overridden, so this image always creates its signing key inside
+# the enclave (src/server/tee/bootstrap.ts) and always attaches the
+# attestation to its claims. LOG_LEVEL and DISABLE_BGP_CHECKS are no longer
+# overridable either: the deployer cannot turn on debug logging or turn off
+# the BGP hijack checks of a running attestor. What the image digest pins
+# is then what runs.
+ENV ENCLAVE_MODE="true"
+
 # Declare every env var that the deployer is allowed to override via
 # instance metadata. Confidential Space enforces a strict policy: only
 # variables present here (and listed in the launch_policy label below)
 # can be set with `tee-env-<NAME>` at VM creation.
-ENV ENCLAVE_MODE=""
 ENV ENCLAVE_DOMAIN=""
 ENV ACME_EMAIL=""
 ENV ACME_DIRECTORY_URL=""
 ENV GOOGLE_PROJECT_ID=""
 ENV LOG_NAME=""
-ENV LOG_LEVEL=""
 ENV PORT=""
 ENV HTTP_PORT=""
 ENV HTTPS_PORT=""
-ENV DISABLE_BGP_CHECKS=""
 
-LABEL "tee.launch_policy.allow_env_override"="ENCLAVE_MODE,ENCLAVE_DOMAIN,ACME_EMAIL,ACME_DIRECTORY_URL,GOOGLE_PROJECT_ID,LOG_NAME,LOG_LEVEL,PORT,HTTP_PORT,HTTPS_PORT,DISABLE_BGP_CHECKS"
+LABEL "tee.launch_policy.allow_env_override"="ENCLAVE_DOMAIN,ACME_EMAIL,ACME_DIRECTORY_URL,GOOGLE_PROJECT_ID,LOG_NAME,PORT,HTTP_PORT,HTTPS_PORT"
 
 EXPOSE 80 443
 CMD ["npm", "run", "start"]

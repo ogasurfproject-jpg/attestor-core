@@ -13,6 +13,52 @@ bootstrap that:
 All TEE behavior is gated on `ENCLAVE_MODE=true`. Without it, the binary
 behaves identically to the existing non-TEE deployment.
 
+## Changes in this fork (ogasurfproject-jpg/attestor-core, branch `yoriai/ephemeral-signing-key`)
+
+Upstream loads the attestor's signing key from Secret Manager, where the
+operator put it (step 3 below, upstream). Whoever generated that key can
+sign claims outside the enclave with the same address, and the attestation
+JWT names only the address, is cached for minutes and is the same for every
+claim in that window, so it can be copied onto a claim signed elsewhere. The
+attestation then says which image held the key, not that the image made the
+signature.
+
+This fork closes that:
+
+1. The signing key is created inside the enclave at every boot
+   (`Wallet.createRandom()` in `src/server/tee/bootstrap.ts`), replaces any
+   `PRIVATE_KEY` already in the environment, and is never read from Secret
+   Manager, written anywhere or logged. `src/server/tee/secret-loader.ts`
+   no longer fetches `attestor-signing-key`; `deploy.sh secrets` no longer
+   uploads one and refuses to run with `SIGNING_KEY` set.
+2. `gcp.dockerfile` fixes `ENCLAVE_MODE=true` in the image and removes
+   `ENCLAVE_MODE`, `LOG_LEVEL` and `DISABLE_BGP_CHECKS` from the launch
+   policy's allowed overrides, so the deployer cannot run the image without
+   the enclave bootstrap, turn on debug logging, or turn off the BGP hijack
+   checks. What the image digest pins is what runs.
+3. `deploy.sh` gains `schedule`, `start` and `stop`, to run the VM only
+   between set hours. Each start is a new boot: a new key, a new
+   attestation.
+
+With these, a verifier that accepts a claim should require all of:
+
+- the claim's signature recovers to `signatures.attestorAddress`;
+- `signatures.claimAttestation.report` is a Confidential Space PKI token
+  whose `x5c` chain ends at Google's Confidential Space root certificate,
+  signed by the chain's leaf, within the validity of every certificate;
+- `iss` is `https://confidentialcomputing.googleapis.com` and `aud` is
+  `https://reclaimprotocol.org`;
+- `eat_nonce` contains `attestor_public_key:<signatures.attestorAddress>`;
+- `swname` is `CONFIDENTIAL_SPACE`, `dbgstat` is `disabled-since-boot`
+  and `submods.confidential_space.support_attributes` contains `STABLE`
+  (the production image, not the debug one);
+- `submods.container.image_digest` is the digest of an image built from a
+  published commit of this fork (`./deploy/build.sh --verify` rebuilds it
+  bit for bit).
+
+What remains to be trusted is the hardware (AMD SEV), Google's attestation
+service and root certificate, and the code at that commit.
+
 ## Configuration
 
 `deploy/deploy.sh` reads `deploy/build.env` (gitignored). Required:
@@ -46,10 +92,9 @@ cp deploy/build.env.example deploy/build.env
 # at it BEFORE creating the VM, otherwise the first ACME order fails
 # and the VM logs the failure (recoverable: see "First-boot recovery").
 
-# 3. Generate keys locally and upload to Secret Manager.
-SIGNING_KEY=$(openssl rand -hex 32)
+# 3. Generate the OPRF keys locally and upload them to Secret Manager.
+#    (This fork: no signing key. The attestor creates it in the enclave.)
 eval "$(npm run --silent generate:toprf-keys 2>&1 | grep -E '^(TOPRF|TOPRF_SHARE)')"
-SIGNING_KEY="0x${SIGNING_KEY}" \
 TOPRF_PUBLIC_KEY="${TOPRF_PUBLIC_KEY}" \
 TOPRF_SHARE_PRIVATE_KEY="${TOPRF_SHARE_PRIVATE_KEY}" \
 TOPRF_SHARE_PUBLIC_KEY="${TOPRF_SHARE_PUBLIC_KEY}" \
@@ -164,7 +209,8 @@ if (got !== expected) throw new Error('attestation does not match signer')
 1. `installCloudLogging` — replaces pino's stdout destination with a
    stream that posts entries to Cloud Logging under `LOG_NAME`. From
    this point on every log line lands in Cloud Logging.
-2. `loadSecretsIntoEnv` — fetches `attestor-signing-key`,
+2. (this fork) the signing key is created in the enclave and set as
+   `PRIVATE_KEY`; then `loadSecretsIntoEnv` fetches
    `attestor-toprf-share-private`, `attestor-toprf-share-public`,
    `attestor-toprf-public` from Secret Manager and populates
    `process.env` so the existing `getEnvVariable` consumers see them.

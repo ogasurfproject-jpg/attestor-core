@@ -9,8 +9,14 @@ set -e
 #
 # Steps:
 #   provision  one-time: create service account, grant IAM, reserve IP
-#   secrets    one-time: upload signing key + OPRF material to Secret Manager
+#   secrets    one-time: upload OPRF material to Secret Manager
+#              (fork change: there is no signing key to upload; the attestor
+#              creates it inside the enclave at every boot)
 #   create     create the Confidential Space VM
+#   schedule   fork addition: run the VM only between set hours
+#              (SCHEDULE_START / SCHEDULE_STOP, cron, in SCHEDULE_TZ)
+#   start      fork addition: start the VM now, outside the set hours
+#   stop       fork addition: stop the VM now
 #   update     update the VM's image reference + tee-env metadata, restart
 #   status     show VM state + recent logs
 #
@@ -18,6 +24,9 @@ set -e
 #   ./deploy/deploy.sh provision
 #   ./deploy/deploy.sh secrets
 #   ./deploy/deploy.sh create v1
+#   ./deploy/deploy.sh schedule
+#   ./deploy/deploy.sh start
+#   ./deploy/deploy.sh stop
 #   ./deploy/deploy.sh update v2
 #   ./deploy/deploy.sh status
 # =============================================================================
@@ -122,7 +131,9 @@ cmd_provision() {
 }
 
 cmd_secrets() {
-    [[ -z "${SIGNING_KEY:-}" ]] && err "SIGNING_KEY env var required (0x-prefixed hex)"
+    # Fork change: no SIGNING_KEY. The attestor creates its signing key inside
+    # the enclave at every boot and never reads one from Secret Manager.
+    [[ -n "${SIGNING_KEY:-}" ]] && err "SIGNING_KEY is set, but this fork never uploads or reads a signing key; unset it"
     [[ -z "${TOPRF_PUBLIC_KEY:-}" ]] && err "TOPRF_PUBLIC_KEY env var required"
     [[ -z "${TOPRF_SHARE_PRIVATE_KEY:-}" ]] && err "TOPRF_SHARE_PRIVATE_KEY env var required"
     [[ -z "${TOPRF_SHARE_PUBLIC_KEY:-}" ]] && err "TOPRF_SHARE_PUBLIC_KEY env var required"
@@ -139,7 +150,6 @@ cmd_secrets() {
         fi
         log "Uploaded ${id}"
     }
-    upload attestor-signing-key         "${SIGNING_KEY}"
     upload attestor-toprf-public        "${TOPRF_PUBLIC_KEY}"
     upload attestor-toprf-share-private "${TOPRF_SHARE_PRIVATE_KEY}"
     upload attestor-toprf-share-public  "${TOPRF_SHARE_PUBLIC_KEY}"
@@ -147,17 +157,18 @@ cmd_secrets() {
 
 build_metadata() {
     local image_ref="$1"
+    # Fork change: ENCLAVE_MODE is fixed in the image, and LOG_LEVEL and
+    # DISABLE_BGP_CHECKS are not overridable (gcp.dockerfile). The launcher
+    # refuses to start a container given an override its policy does not
+    # allow, so they are not set here.
     cat <<EOF
 tee-image-reference=${image_ref}
 tee-restart-policy=Never
 tee-container-log-redirect=${LOG_REDIRECT}
-tee-env-ENCLAVE_MODE=true
 tee-env-ENCLAVE_DOMAIN=${DOMAIN}
 tee-env-ACME_EMAIL=${ACME_EMAIL}
 tee-env-GOOGLE_PROJECT_ID=${PROJECT_ID}
 tee-env-LOG_NAME=attestor-core
-tee-env-LOG_LEVEL=info
-tee-env-DISABLE_BGP_CHECKS=1
 EOF
 }
 
@@ -231,6 +242,58 @@ cmd_status() {
         --format='table(timestamp,severity,jsonPayload.message)'
 }
 
+# Fork addition: run the VM only between set hours. The Compute Engine
+# service agent does the starting and stopping, so it needs
+# roles/compute.instanceAdmin.v1. Each start is a new boot, so a new signing
+# key and a new attestation; a claim always carries the attestation of the
+# boot that signed it.
+SCHEDULE_NAME="${SCHEDULE_NAME:-${INSTANCE}-hours}"
+SCHEDULE_START="${SCHEDULE_START:-0 10 * * *}"
+SCHEDULE_STOP="${SCHEDULE_STOP:-0 12 * * *}"
+SCHEDULE_TZ="${SCHEDULE_TZ:-Asia/Tokyo}"
+
+cmd_schedule() {
+    local number
+    number=$(gcloud projects describe "${PROJECT_ID}" --format='value(projectNumber)')
+    [[ -z "${number}" ]] && err "Could not read the project number of ${PROJECT_ID}"
+
+    log "Granting roles/compute.instanceAdmin.v1 to the Compute Engine service agent (it starts and stops ${INSTANCE})"
+    gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+        --member="serviceAccount:service-${number}@compute-system.iam.gserviceaccount.com" \
+        --role="roles/compute.instanceAdmin.v1" \
+        --condition=None >/dev/null
+
+    log "Instance schedule ${SCHEDULE_NAME}: start '${SCHEDULE_START}', stop '${SCHEDULE_STOP}' (${SCHEDULE_TZ})"
+    gcloud compute resource-policies describe "${SCHEDULE_NAME}" \
+        --region="${REGION}" --project="${PROJECT_ID}" >/dev/null 2>&1 \
+        || gcloud compute resource-policies create instance-schedule "${SCHEDULE_NAME}" \
+            --region="${REGION}" --project="${PROJECT_ID}" \
+            --vm-start-schedule="${SCHEDULE_START}" \
+            --vm-stop-schedule="${SCHEDULE_STOP}" \
+            --timezone="${SCHEDULE_TZ}"
+
+    if gcloud compute instances describe "${INSTANCE}" \
+        --zone="${ZONE}" --project="${PROJECT_ID}" \
+        --format='value(resourcePolicies)' | grep -qE "/${SCHEDULE_NAME}(;|\$)"; then
+        log "${SCHEDULE_NAME} is already attached to ${INSTANCE}"
+    else
+        log "Attaching ${SCHEDULE_NAME} to ${INSTANCE}"
+        gcloud compute instances add-resource-policies "${INSTANCE}" \
+            --resource-policies="${SCHEDULE_NAME}" \
+            --zone="${ZONE}" --project="${PROJECT_ID}"
+    fi
+}
+
+cmd_start() {
+    log "Starting ${INSTANCE}"
+    gcloud compute instances start "${INSTANCE}" --zone="${ZONE}" --project="${PROJECT_ID}"
+}
+
+cmd_stop() {
+    log "Stopping ${INSTANCE}"
+    gcloud compute instances stop "${INSTANCE}" --zone="${ZONE}" --project="${PROJECT_ID}"
+}
+
 cmd_recreate() {
     local tag="${1:-v1}"
     log "Deleting ${INSTANCE} (image family is set at create time, so a switch needs delete+create)"
@@ -245,6 +308,9 @@ case "${1:-}" in
     create)    cmd_create "${2:-}" ;;
     update)    cmd_update "${2:-}" ;;
     recreate)  cmd_recreate "${2:-}" ;;
+    schedule)  cmd_schedule ;;
+    start)     cmd_start ;;
+    stop)      cmd_stop ;;
     status)    cmd_status ;;
-    *) echo "Usage: $0 {provision|secrets|create <tag>|update <tag>|recreate <tag>|status}"; exit 1 ;;
+    *) echo "Usage: $0 {provision|secrets|create <tag>|schedule|start|stop|update <tag>|recreate <tag>|status}"; exit 1 ;;
 esac
