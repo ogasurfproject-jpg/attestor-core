@@ -1,7 +1,10 @@
 # check=skip=SecretsUsedInArgOrEnv
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
 # Reproducible build for the GCP Confidential Space deployment.
 # Same source + same builder image digest = same OCI tarball sha256.
+# Fork change: the Dockerfile frontend is pinned by digest as well, since
+# the 1.7 tag moves; the digest is the one the fork's CI resolved for
+# docker/dockerfile:1.7 on 2026-12-08 (run 47971889144).
 #
 # Base image: node:24.13.0 (Debian bookworm). Pinned by digest so apt
 # repositories cannot drift between builds. Update both the tag and the

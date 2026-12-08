@@ -64,6 +64,13 @@ This fork closes that:
    creates the `gcr.io` repository when the image lives there; `dns-check`
    checks that the domain points at the static IP before the first boot
    asks Let's Encrypt for a certificate.
+7. `.github/workflows/yoriai-image.yaml` builds the image twice in public
+   CI at the commit it runs on, compares the two OCI tarballs and prints
+   the digest; started by hand with `push`, and only after the two builds
+   match, it copies the image unchanged to `ghcr.io/<owner>/attestor-core`
+   (skopeo `--preserve-digests`) and checks the registry names the same
+   digest. `gcp.dockerfile` pins the Dockerfile frontend by digest, so a
+   rebuild later does not pick up a moved `docker/dockerfile:1.7` tag.
 
 With these, a verifier that accepts a claim should require all of:
 
