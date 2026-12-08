@@ -1,0 +1,79 @@
+name: Reproducible image (yoriai)
+
+# Fork addition (ogasurfproject-jpg/attestor-core, branch yoriai/ephemeral-signing-key).
+# Builds the Confidential Space image twice with deploy/build.sh at the commit
+# it runs on, compares the two OCI tarballs and prints the image digest. With
+# push, and only after the two builds match, copies the image unchanged to
+# ghcr.io/<owner>/attestor-core:<tag> (skopeo --preserve-digests) and checks
+# that the registry names the same digest. Anyone can rerun the build at the
+# same commit and compare the digest with the one the attestation names.
+# Starts when this file changes on the branch (build and compare only, no
+# push), or by hand. Nothing else in the fork starts it.
+
+on:
+  push:
+    branches: [yoriai/ephemeral-signing-key]
+    paths: ['.github/workflows/yoriai-image.yaml']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Image tag (letters, digits, dot, underscore, dash)'
+        required: true
+        default: 'v1'
+      push:
+        description: 'Push to ghcr.io after the two builds match'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: yoriai-image
+  cancel-in-progress: false
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    env:
+      TAG: ${{ inputs.tag || 'v1' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The tag
+        run: |
+          [[ "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || { echo "not a usable tag: $TAG"; exit 1; }
+      - name: Build twice, compare, keep the OCI layout
+        run: ./deploy/build.sh "$TAG" --verify --no-push --out "$RUNNER_TEMP/img"
+      - name: Push to ghcr.io, unchanged
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.push }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          command -v skopeo >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q skopeo; }
+          image="ghcr.io/${OWNER,,}/attestor-core:${TAG}"
+          want="$(cat "$RUNNER_TEMP/img/digest")"
+          printf '%s' "$GH_TOKEN" | skopeo login ghcr.io -u "$ACTOR" --password-stdin
+          skopeo copy --preserve-digests "oci:$RUNNER_TEMP/img/oci" "docker://$image"
+          got="sha256:$(skopeo inspect --raw "docker://$image" | sha256sum | cut -d' ' -f1)"
+          [[ "$got" == "$want" ]] || { echo "the registry has $got, the build is $want"; exit 1; }
+          echo "PUSHED ghcr.io/${OWNER,,}/attestor-core@$want"
+      - name: Summary
+        if: always()
+        env:
+          PUSHED: ${{ github.event_name == 'workflow_dispatch' && inputs.push }}
+        run: |
+          {
+            echo "commit: $GITHUB_SHA"
+            echo "tag: $TAG"
+            echo "digest: $(cat "$RUNNER_TEMP/img/digest" 2>/dev/null || echo none)"
+            echo "push asked: $PUSHED"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
