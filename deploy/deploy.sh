@@ -47,6 +47,16 @@ REGISTRY="${REGISTRY:-gcr.io/${PROJECT_ID}}"
 ZONE="${ZONE:-asia-south2-a}"
 INSTANCE="${INSTANCE:-attestor-prod}"
 MACHINE_TYPE="${MACHINE_TYPE:-n2d-standard-2}"
+# Fork addition: AMD SEV (N2D) or Intel TDX (C3). Confidential Space runs on these two.
+CONFIDENTIAL_COMPUTE_TYPE="${CONFIDENTIAL_COMPUTE_TYPE:-SEV}"
+# Fork addition: Intel Trust Authority, the attestation verifier Intel runs beside
+# Google's. Both or neither: ITA_REGION (US or EU) and ITA_API_KEY_FILE, a file
+# holding Intel's attestation API key. The key goes into the VM's metadata (ita-region
+# and ita-api-key), where the Confidential Space launcher reads them. This script
+# never prints the key and never puts it on a command line: gcloud reads it from a
+# private copy of the file without its trailing newline. Needs TDX.
+ITA_REGION="${ITA_REGION:-}"
+ITA_API_KEY_FILE="${ITA_API_KEY_FILE:-}"
 SERVICE_ACCOUNT="${SERVICE_ACCOUNT:-tee-attestor-sa@${PROJECT_ID}.iam.gserviceaccount.com}"
 STATIC_IP_NAME="${STATIC_IP_NAME:-attestor-prod-ip}"
 REGION="${REGION:-${ZONE%-*}}"
@@ -188,6 +198,28 @@ cmd_secrets() {
     upload attestor-toprf-share-public  "${TOPRF_SHARE_PUBLIC_KEY}"
 }
 
+# Fork addition: the Intel Trust Authority key, read from its file, checked
+# for its form and returned without a newline. Never echoed by the callers.
+ita_api_key() {
+    local key
+    key="$(tr -d '\r\n' < "${ITA_API_KEY_FILE}")" || return 1
+    [[ "${key}" =~ ^[A-Za-z0-9+/=._-]{16,512}$ ]] || return 1
+    printf '%s' "${key}"
+}
+
+check_machine() {
+    case "${CONFIDENTIAL_COMPUTE_TYPE}" in
+        SEV|TDX) ;;
+        *) err "CONFIDENTIAL_COMPUTE_TYPE must be SEV or TDX" ;;
+    esac
+    if [[ -n "${ITA_REGION}${ITA_API_KEY_FILE}" ]]; then
+        [[ "${ITA_REGION}" == "US" || "${ITA_REGION}" == "EU" ]] || err "ITA_REGION must be US or EU"
+        [[ -n "${ITA_API_KEY_FILE}" && -r "${ITA_API_KEY_FILE}" ]] || err "ITA_API_KEY_FILE must name a readable file"
+        [[ "${CONFIDENTIAL_COMPUTE_TYPE}" == "TDX" ]] || err "Intel Trust Authority needs CONFIDENTIAL_COMPUTE_TYPE=TDX"
+        ita_api_key > /dev/null || err "The key in ITA_API_KEY_FILE is not in the expected form (it is not printed)"
+    fi
+}
+
 build_metadata() {
     local image_ref="$1"
     # Fork change: ENCLAVE_MODE is fixed in the image, and LOG_LEVEL and
@@ -203,6 +235,21 @@ tee-env-ACME_EMAIL=${ACME_EMAIL}
 tee-env-GOOGLE_PROJECT_ID=${PROJECT_ID}
 tee-env-LOG_NAME=attestor-core
 EOF
+    if [[ -n "${ITA_REGION}" ]]; then
+        printf 'ita-region=%s\n' "${ITA_REGION}"
+    fi
+}
+
+# Fork addition: with Intel Trust Authority set, a private copy of the key
+# (mode 600, no newline) for gcloud's --metadata-from-file; removed on exit.
+ITA_KEY_COPY=""
+ita_metadata_flag() {
+    [[ -n "${ITA_REGION}" ]] || return 0
+    ITA_KEY_COPY="$(mktemp)"
+    trap 'rm -f "${ITA_KEY_COPY}"' EXIT
+    chmod 600 "${ITA_KEY_COPY}"
+    ita_api_key > "${ITA_KEY_COPY}"
+    printf '%s' "--metadata-from-file=ita-api-key=${ITA_KEY_COPY}"
 }
 
 # Fork change: the image is either a tag in REGISTRY, resolved here to its
@@ -227,6 +274,7 @@ pinned_image() {
 }
 
 cmd_create() {
+    check_machine
     local pinned
     pinned=$(pinned_image "${1:-v1}")
     log "Pinned image: ${pinned}"
@@ -237,12 +285,23 @@ cmd_create() {
     ip=$(gcloud compute addresses describe "${STATIC_IP_NAME}" \
         --region="${REGION}" --project="${PROJECT_ID}" --format='value(address)')
 
-    log "Creating ${INSTANCE} in ${ZONE} (machine ${MACHINE_TYPE})"
+    # gcloud gives a standard persistent disk unless told; C3 machines (TDX) get a balanced one
+    local disk=()
+    [[ "${CONFIDENTIAL_COMPUTE_TYPE}" == "TDX" ]] && disk=(--boot-disk-type=pd-balanced)
+    local ita=()
+    if [[ -n "${ITA_REGION}" ]]; then
+        ita_metadata_flag > /dev/null
+        ita=("--metadata-from-file=ita-api-key=${ITA_KEY_COPY}")
+    fi
+
+    log "Creating ${INSTANCE} in ${ZONE} (machine ${MACHINE_TYPE}, ${CONFIDENTIAL_COMPUTE_TYPE}${ITA_REGION:+, Intel Trust Authority ${ITA_REGION}})"
     gcloud compute instances create "${INSTANCE}" \
         --project="${PROJECT_ID}" \
         --zone="${ZONE}" \
         --machine-type="${MACHINE_TYPE}" \
-        --confidential-compute-type=SEV \
+        --confidential-compute-type="${CONFIDENTIAL_COMPUTE_TYPE}" \
+        ${disk[@]+"${disk[@]}"} \
+        ${ita[@]+"${ita[@]}"} \
         --shielded-secure-boot \
         --maintenance-policy=TERMINATE \
         --service-account="${SERVICE_ACCOUNT}" \
@@ -255,6 +314,7 @@ cmd_create() {
 }
 
 cmd_update() {
+    check_machine
     local pinned
     pinned=$(pinned_image "${1:-v1}")
     log "Pinned image: ${pinned}"
@@ -262,10 +322,17 @@ cmd_update() {
     local meta
     meta=$(build_metadata "${pinned}" | tr '\n' '~' | sed 's/~$//')
 
+    local ita=()
+    if [[ -n "${ITA_REGION}" ]]; then
+        ita_metadata_flag > /dev/null
+        ita=("--metadata-from-file=ita-api-key=${ITA_KEY_COPY}")
+    fi
+
     log "Updating metadata on ${INSTANCE}"
     gcloud compute instances add-metadata "${INSTANCE}" \
         --project="${PROJECT_ID}" --zone="${ZONE}" \
-        --metadata="^~^${meta}"
+        --metadata="^~^${meta}" \
+        ${ita[@]+"${ita[@]}"}
 
     log "Restarting ${INSTANCE}"
     gcloud compute instances stop "${INSTANCE}" --project="${PROJECT_ID}" --zone="${ZONE}"

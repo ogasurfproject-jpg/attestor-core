@@ -100,8 +100,40 @@ With these, a verifier that accepts a claim should require all of:
   published commit of this fork (`./deploy/build.sh --verify` rebuilds it
   bit for bit).
 
-What remains to be trusted is the hardware (AMD SEV), Google's attestation
-service and root certificate, and the code at that commit.
+What remains to be trusted is the hardware (AMD SEV or Intel TDX), Google's
+attestation service and root certificate, and the code at that commit. On AMD
+SEV the memory is encrypted but the host can still change it; Intel TDX keeps
+the host from reading or changing it. On TDX the attestor can also carry a
+token from Intel Trust Authority (below): a verifier that requires both tokens
+is misled only if Google's verifier and Intel's both are.
+
+## Intel Trust Authority (this fork)
+
+On Intel TDX the attestor also asks the Confidential Space launcher for a
+token from Intel Trust Authority, the attestation verifier Intel runs, with the
+same audience and nonces as Google's (`attestor_public_key:<address>` among
+them). It serves both tokens at `GET /tee/attestations` as
+`{"gcp": "<Google's token>", "ita": "<Intel's token>"}` (`ita` is `null` when
+Intel gave none). A claim answer still carries Google's token alone, in
+`signatures.claimAttestation`. Intel's token is a JWT signed with PS384; its
+header names the signing key (`kid`), published with its certificate chain at
+`https://portal.trustauthority.intel.com/certs` and traceable to the Intel
+Trust Authority Root CA. Google describes the token Intel issues for
+Confidential Space as compatible with its own claims.
+
+To turn it on, set in `deploy/build.env`:
+
+- `CONFIDENTIAL_COMPUTE_TYPE=TDX` and a C3 `MACHINE_TYPE` (for example
+  `c3-standard-4`);
+- `ITA_REGION`, `US` or `EU`;
+- `ITA_API_KEY_FILE`, a file holding an Intel Trust Authority attestation API
+  key (Intel offers a free subscription).
+
+`deploy.sh` puts the region in the VM's metadata as `ita-region` and the key
+as `ita-api-key`, through `gcloud --metadata-from-file` from a private copy of
+the file without its newline, so the key is never printed and never on a
+command line. Without these, or on AMD SEV, the launcher refuses Intel's path;
+the attestor logs that once and serves `ita: null`.
 
 ## Configuration
 
@@ -119,6 +151,8 @@ Optional overrides (sensible defaults in `deploy.sh`):
 | Service account | `tee-attestor-sa@${PROJECT_ID}.iam.gserviceaccount.com` |
 | Zone | `asia-south2-a` |
 | Machine type | `n2d-standard-2` |
+| Confidential computing (this fork) | `SEV`; `CONFIDENTIAL_COMPUTE_TYPE=TDX` with a C3 machine type |
+| Intel Trust Authority (this fork) | off; `ITA_REGION` and `ITA_API_KEY_FILE` turn it on (TDX only) |
 | Instance name | `attestor-prod` |
 | Static IP name | `attestor-prod-ip` |
 | Firewall rule | `allow-attestor` (tcp:80,443 on tag `attestor`) |
@@ -187,7 +221,10 @@ can be deployed by its digest: `./deploy/deploy.sh create
 ```
 
 This creates the VM (`${INSTANCE}` in `${ZONE}`) with:
-- Confidential SEV, shielded secure boot, terminate-on-host-maintenance.
+- Confidential SEV, or TDX with a balanced persistent boot disk (this fork),
+  shielded secure boot, terminate-on-host-maintenance.
+- (this fork) With `ITA_REGION` and `ITA_API_KEY_FILE`, the metadata
+  `ita-region` and `ita-api-key` for Intel Trust Authority.
 - The static IP from `provision`.
 - Image pinned by digest (so the running image cannot be swapped under
   the attestation).

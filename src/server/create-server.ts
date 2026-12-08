@@ -8,6 +8,10 @@ import { WebSocketServer } from 'ws'
 
 import { API_SERVER_PORT, ATTESTOR_ADDRESS_PATHNAME, BROWSER_RPC_PATHNAME, WS_PATHNAME } from '#src/config/index.ts'
 import { AttestorServerSocket } from '#src/server/socket.ts'
+import {
+	TEE_ATTESTATIONS_PATHNAME,
+	teeAttestationsJson
+} from '#src/server/tee/attestation-generate.ts'
 import { getActiveCertificate } from '#src/server/tee/cert-manager.ts'
 import { getAttestorAddress } from '#src/server/utils/generics.ts'
 import { addKeepAlive } from '#src/server/utils/keep-alive.ts'
@@ -73,6 +77,25 @@ export async function createServer(port = ENCLAVE_MODE ? HTTPS_PORT : PORT) {
 		if(url.pathname === ATTESTOR_ADDRESS_PATHNAME) {
 			res.writeHead(200, { 'Content-Type': 'application/json' })
 			res.end(ATTESTOR_ADDRESS_JSON_RES)
+			return
+		}
+
+		// Fork addition: the attestation tokens of this boot (Google's and,
+		// when the VM is set up for it, Intel Trust Authority's)
+		if(url.pathname === TEE_ATTESTATIONS_PATHNAME) {
+			const body = teeAttestationsJson()
+			if(!body) {
+				res.statusCode = 404
+				res.end('No attestation')
+				return
+			}
+
+			res.writeHead(200, {
+				'Content-Type': 'application/json',
+				'Cache-Control': 'no-store',
+				'Access-Control-Allow-Origin': '*'
+			})
+			res.end(body)
 			return
 		}
 
