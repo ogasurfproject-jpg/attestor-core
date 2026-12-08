@@ -23,11 +23,13 @@ import type {
 	ProviderSecretParams,
 	RedactedOrHashedArraySlice
 } from '#src/types/index.ts'
+import { getEnvVariable } from '#src/utils/env.ts'
 import {
 	extractRequestBufferFromTranscript,
 	findIndexInUint8Array,
 	getHttpRequestDataFromTranscript,
 	logger,
+	makeHttpResponseParser,
 	REDACTION_CHAR,
 	REDACTION_CHAR_CODE,
 	strToUint8Array,
@@ -35,8 +37,19 @@ import {
 } from '#src/utils/index.ts'
 
 const OK_HTTP_HEADER = 'HTTP/1.1 200'
-// maximum number of redaction characters to allow in URL
-const MAX_REDACTIONS_IN_PATH = 96
+
+// we need to ensure the HTTP line (METHOD <path> HTTP/1.1) does not
+// contain another request smuggled in, so we set the maximum number of
+// redactions in the path to be less than the length of the minimum valid HTTP
+// request line that can create a smuggle-able tunnel
+// Should be about 59 chars
+const MIN_INJECTION_STR
+	= ' HTTP/1.1\r\n\r\n'
+
+const MAX_REDACTIONS_IN_PATH = +(
+	getEnvVariable('HTTP_MAX_REDACTIONS_IN_PATH')
+	?? (MIN_INJECTION_STR.length - 1)
+)
 const dateHeaderRegex = '[dD]ate: ((?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (?:[0-3][0-9]) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?:[0-9]{4}) (?:[01][0-9]|2[0-3])(?::[0-5][0-9]){2} GMT)'
 const dateDiff = 1000 * 60 * 10 // allow 10 min difference
 
@@ -195,6 +208,8 @@ const HTTP_PROVIDER: Provider<'http'> = {
 			throw new Error('Failed to find response body')
 		}
 
+		const revealFraming = shouldRevealChunkFraming(ctx.version)
+
 		const reveals: RedactedOrHashedArraySlice[] = [
 			{ fromIndex: 0, toIndex: headerEndIndex }
 		]
@@ -218,12 +233,22 @@ const HTTP_PROVIDER: Provider<'http'> = {
 			reveals.push(res.headerIndices['date'])
 		}
 
+		//reveal content-type so the verifier can decode the response body charset
+		if(res.headerIndices['content-type']) {
+			reveals.push(res.headerIndices['content-type'])
+		}
+
+		//reveal transfer-encoding header so the verifier can dechunk the body
+		if(revealFraming && res.headerIndices['transfer-encoding']) {
+			reveals.push(res.headerIndices['transfer-encoding'])
+		}
+
 		const body = uint8ArrayToBinaryStr(res.body)
 
 		const redactions: RedactedOrHashedArraySlice[] = []
 		for(const rs of params.responseRedactions || []) {
 			const processor = processRedactionRequest(
-				body, rs, bodyStartIdx, res.chunks
+				body, rs, bodyStartIdx, res.chunks, revealFraming
 			)
 			for(const { reveal, redactions: reds } of processor) {
 				reveals.push(reveal)
@@ -231,7 +256,21 @@ const HTTP_PROVIDER: Provider<'http'> = {
 			}
 		}
 
-		reveals.sort((a, b) => a.toIndex - b.toIndex)
+		//reveal all chunk framing (size lines + terminator) so the verifier
+		//can dechunk; chunk data stays redacted unless a redaction reveals it
+		if(revealFraming && res.chunks?.length) {
+			let prev = res.headerEndIdx + 4
+			for(const chunk of res.chunks) {
+				reveals.push({ fromIndex: prev, toIndex: chunk.fromIndex })
+				prev = chunk.toIndex
+			}
+
+			reveals.push({ fromIndex: prev, toIndex: response.length })
+		}
+
+		//reveals can overlap (e.g. a redaction reveal spanning chunk framing),
+		//so redact the complement of their union
+		reveals.sort((a, b) => a.fromIndex - b.fromIndex)
 
 		if(reveals.length > 1) {
 			let currentIndex = 0
@@ -240,10 +279,12 @@ const HTTP_PROVIDER: Provider<'http'> = {
 					redactions.push({ fromIndex: currentIndex, toIndex: r.fromIndex })
 				}
 
-				currentIndex = r.toIndex
+				currentIndex = Math.max(currentIndex, r.toIndex)
 			}
 
-			redactions.push({ fromIndex: currentIndex, toIndex: response.length })
+			if(currentIndex < response.length) {
+				redactions.push({ fromIndex: currentIndex, toIndex: response.length })
+			}
 		}
 
 		for(const r of reveals) {
@@ -277,7 +318,12 @@ const HTTP_PROVIDER: Provider<'http'> = {
 		}
 
 		const reqBuffer = extractRequestBufferFromTranscript(receipt)
-		if(clientVersion >= AttestorVersion.ATTESTOR_VERSION_3_1_0) {
+		if(
+			// 3.1.0 introduced a breaking change for request creation
+			// to prevent smuggling attacks
+			clientVersion >= AttestorVersion.ATTESTOR_VERSION_3_1_0
+			|| getEnvVariable('ALLOW_OLDER_INSECURE_PROOFS') !== '1'
+		) {
 			assertNoSmuggle(reqBuffer, params)
 		}
 
@@ -304,28 +350,47 @@ const HTTP_PROVIDER: Provider<'http'> = {
 			throw new Error(`Connection header must be "close", got "${connectionHeader}"`)
 		}
 
-		const serverBlocks = receipt
+		const allServerBlocks = receipt
 			.filter(s => s.sender === 'server')
 			.map((r) => r.message)
-			// filter out fully redacted blocks
-			.filter(b => !b.every(b => b === REDACTION_CHAR_CODE))
+		// drop leading fully-redacted (handshake) blocks so the response starts
+		// at the status line, but keep redacted body records so chunked byte
+		// alignment is preserved for dechunking
+		const firstRealIdx = allServerBlocks
+			.findIndex(b => !b.every(x => x === REDACTION_CHAR_CODE))
+		const serverBlocks = firstRealIdx === -1
+			? []
+			: allServerBlocks.slice(firstRealIdx)
 		const response = concatArrays(...serverBlocks)
 
-		let res: string
-		res = uint8ArrayToStr(response)
+		let bodyStart: number
+		if(shouldRevealCrlf(ctx)) {
+			const responseAfterStatus = response.slice(OK_HTTP_HEADER.length)
+			const separatorIdx = findIndexInUint8Array(
+				responseAfterStatus,
+				strToUint8Array('\r\n\r\n'),
+			)
+			if(separatorIdx === -1) {
+				throw new Error('Response body start not found')
+			}
 
+			bodyStart = OK_HTTP_HEADER.length + separatorIdx + 4
+		} else {
+			bodyStart = OK_HTTP_HEADER.length
+		}
+		const headersText = uint8ArrayToStr(response.slice(0, bodyStart))
 		const okRegex = makeRegex('^HTTP\\/1.1 2\\d{2}')
-		const matchRes = okRegex.exec(res)
+		const matchRes = okRegex.exec(headersText)
 		if(!matchRes) {
 			const statusRegex = makeRegex('^HTTP\\/1.1 (\\d{3})')
-			const matchRes = statusRegex.exec(res)
+			const matchRes = statusRegex.exec(headersText)
 			if(matchRes && matchRes.length > 1) {
 				throw new Error(`Provider returned error ${matchRes[1]}`)
 			}
 
-			let lineEnd = res.indexOf('*')
+			let lineEnd = headersText.indexOf('*')
 			if(lineEnd === -1) {
-				lineEnd = res.indexOf('\n')
+				lineEnd = headersText.indexOf('\n')
 			}
 
 			if(lineEnd === -1) {
@@ -333,19 +398,33 @@ const HTTP_PROVIDER: Provider<'http'> = {
 			}
 
 			throw new Error(
-				`Response did not start with \"HTTP/1.1 2XX\" got "${res.slice(0, lineEnd)}"`
+				`Response did not start with \"HTTP/1.1 2XX\" got "${headersText.slice(0, lineEnd)}"`
 			)
 		}
 
-		let bodyStart: number
-		if(shouldRevealCrlf(ctx)) {
-			bodyStart = res.indexOf('\r\n\r\n', OK_HTTP_HEADER.length) + 4
-			if(bodyStart < 4) {
-				throw new Error('Response body start not found')
-			}
-		} else {
-			bodyStart = OK_HTTP_HEADER.length
+		const paramBody = params.body instanceof Uint8Array
+			? params.body
+			: strToUint8Array(params.body || '')
+
+		if(paramBody.length > 0 && !matchRedactedStrings(paramBody, req.body)) {
+			throw new Error('request body mismatch')
 		}
+
+
+		let body: Uint8Array = response.slice(bodyStart)
+		if(shouldRevealChunkFraming(clientVersion)) {
+			//dechunk the body so matches see contiguous content; redaction
+			//asterisks are preserved as boundaries between revealed slices
+			if(/transfer-encoding:\s*chunked/i.test(headersText)) {
+				body = dechunkResponseBody(body)
+			}
+		}
+
+		const charset = shouldRevealCrlf(ctx)
+			? (ctx.authenticatedResponseCharset ?? getResponseBodyCharset(headersText))
+			: undefined
+		const bodyText = decodeResponseBody(body, charset)
+		let res = headersText + bodyText
 
 		//validate server Date header if present
 		const dateHeader = makeRegex(dateHeaderRegex).exec(res)
@@ -362,21 +441,11 @@ const HTTP_PROVIDER: Provider<'http'> = {
 			}
 		}
 
-
-		const paramBody = params.body instanceof Uint8Array
-			? params.body
-			: strToUint8Array(params.body || '')
-
-		if(paramBody.length > 0 && !matchRedactedStrings(paramBody, req.body)) {
-			throw new Error('request body mismatch')
+		if(!shouldRevealChunkFraming(clientVersion) && !secretParams) {
+			//legacy clients redact chunk framing; collapse asterisk runs so
+			//matches can span the redacted framing
+			res = res.slice(bodyStart).replace(/\*{3,}/g, '')
 		}
-
-
-		//remove asterisks to account for chunks in the middle of revealed strings
-		if(!secretParams) {
-			res = res.slice(bodyStart).replace(/(\*){3,}/g, '')
-		}
-
 
 		for(const { type, value, invert } of params.responseMatches || []) {
 			const inv = Boolean(invert) // explicitly cast to boolean
@@ -493,6 +562,58 @@ function shouldRevealCrlf({ version }: ProviderCtx) {
 	return version >= AttestorVersion.ATTESTOR_VERSION_2_0_1
 }
 
+// revealing chunk framing (instead of redacting it) + dechunking on the
+// verifier is a breaking change; older clients still redact framing and rely
+// on the asterisk-collapse matching path
+function shouldRevealChunkFraming(version: AttestorVersion) {
+	return version >= AttestorVersion.ATTESTOR_VERSION_3_2_0
+}
+
+// Receipt bodies contain claimant-selected redactions and OPRF replacements.
+// They cannot prove original BOM, declaration precedence, or HTML context.
+// Keep the established header/default policy until document charset selection
+// is independently authenticated against the original response.
+function getResponseBodyCharset(headers: string) {
+	const contentType = /(?:^|[\r\n*])content-type\s*:\s*([^*\r\n]*)/i
+		.exec(headers)?.[1]
+	if(typeof contentType === 'undefined') {
+		return undefined
+	}
+
+	const charsetMatch = /(?:^|;)\s*charset\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^;\s]*))/i
+		.exec(contentType)
+	if(!charsetMatch) {
+		return undefined
+	}
+
+	const charset = charsetMatch[1]?.replace(/\\(.)/g, '$1') ?? charsetMatch[2]
+	return charset.trim() || undefined
+}
+
+function decodeResponseBody(body: Uint8Array, charset: string | undefined) {
+	try {
+		return new TextDecoder(charset ?? 'utf-8').decode(body)
+	} catch(error) {
+		if(charset) {
+			throw new Error(`Unsupported response charset "${charset}"`, { cause: error })
+		}
+
+		throw error
+	}
+}
+
+// dechunk a revealed body by reusing the byte-oriented parser: wrap it in a
+// minimal (already-validated) header block. streamEnded() is skipped to
+// tolerate trailing bytes.
+function dechunkResponseBody(body: Uint8Array) {
+	const parser = makeHttpResponseParser()
+	parser.onChunk(concatenateUint8Arrays([
+		strToUint8Array('HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n'),
+		body,
+	]))
+	return parser.res.body ?? new Uint8Array()
+}
+
 function getHostPort(params: ProviderParams<'http'>, secretParams: ProviderSecretParams<'http'>) {
 	const { host } = new URL(getURL(params, secretParams))
 	if(!host) {
@@ -533,6 +654,7 @@ function* processRedactionRequest(
 	rs: HTTPResponseRedaction,
 	bodyStartIdx: number,
 	resChunks: ArraySlice[] | undefined,
+	revealFraming: boolean,
 ): Generator<RedactionItem> {
 	let element = body
 	let elementIdx = 0
@@ -648,7 +770,6 @@ function* processRedactionRequest(
 
 	function* addRedaction(
 		hash: RedactedOrHashedArraySlice['hash'] | null = rs.hash,
-		_resChunks = resChunks
 	): Generator<RedactionItem> {
 		if(elementIdx < 0 || !elementLength) {
 			return
@@ -656,14 +777,12 @@ function* processRedactionRequest(
 
 		const reveal = getReveal(elementIdx, elementLength, hash || undefined)
 
-		yield {
-			reveal,
-			redactions: getRedactionsForChunkHeaders(
-				reveal.fromIndex,
-				reveal.toIndex,
-				_resChunks
-			)
-		}
+		// new clients leave chunk framing revealed (verifier dechunks); older
+		// clients redact the framing inside a reveal that spans chunks
+		const redactions = revealFraming
+			? []
+			: getRedactionsForChunkHeaders(reveal.fromIndex, reveal.toIndex, resChunks)
+		yield { reveal, redactions }
 	}
 
 	function getReveal(

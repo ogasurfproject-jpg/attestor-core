@@ -28,7 +28,7 @@ export const DNS_SERVERS = [
 // 10m
 export const MAX_CLAIM_TIMESTAMP_DIFF_S = 10 * 60
 
-export const CURRENT_ATTESTOR_VERSION = AttestorVersion.ATTESTOR_VERSION_3_1_0
+export const CURRENT_ATTESTOR_VERSION = AttestorVersion.ATTESTOR_VERSION_3_2_0
 
 export const DEFAULT_METADATA: InitRequest = {
 	signatureType: ServiceSignatureType.SERVICE_SIGNATURE_TYPE_ETH,
@@ -51,6 +51,14 @@ export const MAX_PAYLOAD_SIZE = 512 * 1024 * 1024 // 512MB
 export const DEFAULT_AUTH_EXPIRY_S = 15 * 60 // 15m
 
 export const DEFAULT_RPC_TIMEOUT_MS = 90_000
+
+/**
+ * Max length of the websocket URL's query string, which carries
+ * the init messages when connecting to an attestor. Proxies & WAFs
+ * commonly reject longer query strings (e.g. the AWS WAF core rule
+ * set limits them to 2048 bytes), so we stay a bit under that.
+ */
+export const MAX_WS_INIT_QUERY_LENGTH = 2000
 
 export const TOPRF_DOMAIN_SEPARATOR = 'reclaim-toprf'
 

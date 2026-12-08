@@ -115,6 +115,7 @@ export const AttestorVersion = {
   ATTESTOR_VERSION_2_0_1: 4,
   ATTESTOR_VERSION_3_0_0: 5,
   ATTESTOR_VERSION_3_1_0: 6,
+  ATTESTOR_VERSION_3_2_0: 7,
   UNRECOGNIZED: -1,
 } as const;
 
@@ -128,6 +129,7 @@ export namespace AttestorVersion {
   export type ATTESTOR_VERSION_2_0_1 = typeof AttestorVersion.ATTESTOR_VERSION_2_0_1;
   export type ATTESTOR_VERSION_3_0_0 = typeof AttestorVersion.ATTESTOR_VERSION_3_0_0;
   export type ATTESTOR_VERSION_3_1_0 = typeof AttestorVersion.ATTESTOR_VERSION_3_1_0;
+  export type ATTESTOR_VERSION_3_2_0 = typeof AttestorVersion.ATTESTOR_VERSION_3_2_0;
   export type UNRECOGNIZED = typeof AttestorVersion.UNRECOGNIZED;
 }
 
@@ -154,6 +156,9 @@ export function attestorVersionFromJSON(object: any): AttestorVersion {
     case 6:
     case "ATTESTOR_VERSION_3_1_0":
       return AttestorVersion.ATTESTOR_VERSION_3_1_0;
+    case 7:
+    case "ATTESTOR_VERSION_3_2_0":
+      return AttestorVersion.ATTESTOR_VERSION_3_2_0;
     case -1:
     case "UNRECOGNIZED":
     default:
@@ -177,6 +182,8 @@ export function attestorVersionToJSON(object: AttestorVersion): string {
       return "ATTESTOR_VERSION_3_0_0";
     case AttestorVersion.ATTESTOR_VERSION_3_1_0:
       return "ATTESTOR_VERSION_3_1_0";
+    case AttestorVersion.ATTESTOR_VERSION_3_2_0:
+      return "ATTESTOR_VERSION_3_2_0";
     case AttestorVersion.UNRECOGNIZED:
     default:
       return "UNRECOGNIZED";
