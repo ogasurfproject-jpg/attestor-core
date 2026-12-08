@@ -132,9 +132,38 @@ function isFresh(cert: PersistedCert): boolean {
 	}
 }
 
+/**
+ * Fork change: the TLS key and the certificate signing request for ACME.
+ *
+ * acme.crypto.createCsr builds the request with @peculiar/x509 1.x.
+ * @reclaimprotocol/tls 0.2 brings its own @peculiar/x509 3.x, and the two
+ * versions register their algorithm classes in the one tsyringe container
+ * they share (node_modules/tsyringe). Once the TLS library is loaded, which
+ * src/scripts/start-server.ts does before anything else, 1.x picks up a 3.x
+ * AlgorithmIdentifier that its own ASN.1 serializer has no schema for, and
+ * createCsr throws "Cannot get schema for 'AlgorithmIdentifier' target". The
+ * attestor exited that way on its first boot in Confidential Space
+ * (2026-12-08). node-forge, which acme-client still ships as acme.forge,
+ * builds and signs the request without @peculiar/x509. The key is an RSA 2048
+ * key made by Node's crypto, as before.
+ */
+export async function createKeyAndCsr(
+	domain: string
+): Promise<{ keyPem: Buffer, csrPem: Buffer }> {
+	const keyPem = await acme.crypto.createPrivateKey()
+	const [, csrPem] = await acme.forge.createCsr(
+		{ commonName: domain, altNames: [domain] },
+		keyPem
+	)
+	return { keyPem, csrPem }
+}
+
 async function obtainViaAcme(
 	cfg: CertManagerConfig
 ): Promise<PersistedCert> {
+	// Fork change: acme-client's own progress lines go to the attestor's log,
+	// so a certificate that cannot be had says at which step and why.
+	acme.setLogger((message) => LOGGER.info({ acme: message }, 'tee: acme'))
 	const persistedAccount = await loadPersistedAccount(cfg.projectId, cfg.domain)
 	const accountKey = persistedAccount
 		? Buffer.from(persistedAccount.accountKeyPem, 'utf8')
@@ -146,10 +175,7 @@ async function obtainViaAcme(
 		accountUrl: persistedAccount?.accountUrl
 	})
 
-	const [certKey, csr] = await acme.crypto.createCsr({
-		commonName: cfg.domain,
-		altNames: [cfg.domain]
-	})
+	const { keyPem: certKey, csrPem: csr } = await createKeyAndCsr(cfg.domain)
 
 	const challengeServer = new AcmeChallengeServer()
 	await challengeServer.start(cfg.httpChallengePort)
@@ -159,6 +185,13 @@ async function obtainViaAcme(
 			email: cfg.email,
 			termsOfServiceAgreed: true,
 			challengePriority: ['http-01'],
+			// Fork change: no self-check of the challenge before Let's Encrypt
+			// checks it. The self-check fetches http://<domain>/... from inside
+			// the VM, through the VM's own external address, which Let's
+			// Encrypt's own check does not need; when that loop back is not
+			// routed, the self-check fails after minutes of retries and the
+			// attestor exits without a certificate it could have had.
+			skipChallengeVerification: true,
 			challengeCreateFn: async(_authz, challenge, keyAuthorization) => {
 				if(challenge.type !== 'http-01') {
 					throw new Error(`unsupported challenge: ${challenge.type}`)

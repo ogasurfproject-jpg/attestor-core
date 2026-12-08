@@ -2,7 +2,7 @@ import { Logging } from '@google-cloud/logging'
 import { Writable } from 'stream'
 
 import type { LogLevel } from '#src/types/index.ts'
-import { setLoggerDestination } from '#src/utils/logger.ts'
+import { logger as LOGGER, setLoggerDestination } from '#src/utils/logger.ts'
 
 // Map pino numeric levels to Cloud Logging severities.
 function pinoLevelToSeverity(level: number): string {
@@ -83,7 +83,12 @@ class CloudLoggingStream extends Writable {
 				}
 			)
 			// Cloud Logging buffers internally; don't block the producer.
-			this.cloudLogger.write(entry).catch(() => undefined)
+			// Fork change: the write is remembered until it settles, so
+			// flushCloudLogging() can wait for it before the process exits.
+			const pending: Promise<unknown> = this.cloudLogger.write(entry)
+				.catch(() => undefined)
+				.finally(() => pendingWrites.delete(pending))
+			pendingWrites.add(pending)
 		} catch {
 			// Never let logging crash the process.
 		}
@@ -93,6 +98,51 @@ class CloudLoggingStream extends Writable {
 }
 
 let installed = false
+const pendingWrites = new Set<Promise<unknown>>()
+
+/**
+ * Fork addition: waits until every log line handed to Cloud Logging so far
+ * has been sent (or has failed), or until timeoutMs has passed. Resolves,
+ * never rejects.
+ */
+export async function flushCloudLogging(timeoutMs: number): Promise<void> {
+	let timer: NodeJS.Timeout | undefined
+	const timeout = new Promise<void>((resolve) => {
+		timer = setTimeout(resolve, timeoutMs)
+	})
+	await Promise.race([
+		Promise.allSettled([...pendingWrites]).then(() => undefined),
+		timeout
+	])
+	clearTimeout(timer)
+}
+
+let exiting = false
+
+/**
+ * Fork change: an error nothing else caught ends the process, as before, but
+ * first goes to the log and waits up to 5 s for the log to be sent. The
+ * production Confidential Space image does not pass the container's stderr
+ * to Cloud Logging, so an error that only reaches stderr leaves no trace of
+ * why the attestor stopped (2026-12-08: the first boot ended on an error
+ * that only a debug VM showed).
+ */
+export function exitAfterLogging(err: unknown, what: string): void {
+	if(exiting) {
+		return
+	}
+
+	exiting = true
+	try {
+		LOGGER.error({ err }, `tee: ${what}, exiting`)
+	} catch{
+		// the log line is best effort; the exit below is not
+	}
+
+	console.error(`tee: ${what}, exiting:`, err)
+	flushCloudLogging(5000)
+		.finally(() => process.exit(1))
+}
 
 /**
  * Replaces the default pino logger with one that forwards every log line
@@ -134,7 +184,7 @@ export function installCloudLogging(opts: CloudLoggingOptions): void {
 			return
 		}
 
-		throw reason
+		exitAfterLogging(reason, 'unhandled rejection')
 	})
 	process.on('uncaughtException', (err) => {
 		if(isLoggingErr(err)) {
@@ -144,7 +194,7 @@ export function installCloudLogging(opts: CloudLoggingOptions): void {
 			return
 		}
 
-		throw err
+		exitAfterLogging(err, 'uncaught exception')
 	})
 
 	const stream = new CloudLoggingStream(opts.projectId, opts.logName)
