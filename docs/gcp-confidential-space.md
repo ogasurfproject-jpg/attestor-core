@@ -45,9 +45,21 @@ With these, a verifier that accepts a claim should require all of:
 - the claim's signature recovers to `signatures.attestorAddress`;
 - `signatures.claimAttestation.report` is a Confidential Space PKI token
   whose `x5c` chain ends at Google's Confidential Space root certificate,
-  signed by the chain's leaf, within the validity of every certificate;
+  signed by the chain's leaf, within the validity of every certificate.
+  Pin the root beforehand: Google's PKI token validation endpoint
+  (`https://confidentialcomputing.googleapis.com/.well-known/attestation-pki-root`)
+  names it in `root_ca_uri`
+  (`.../.well-known/confidential_space_root.crt`). On 2026-12-08 that was
+  `CN=Confidential Space Root CA`, valid 2024-01-19 to 2034-01-16, whose DER
+  has SHA-256
+  `148b293821bb0c6a317f413c8ba475814091cb22d49b9e3c94198db8e8f86c39` and
+  SHA-1 `b95120742c24e3aa34042e1c3ba3aad28b212321` (the fingerprint Google's
+  documentation prints); `src/server/utils/gcp-attestation.ts` carries the
+  same certificate. Google rotates it every 10 years;
 - `iss` is `https://confidentialcomputing.googleapis.com` and `aud` is
   `https://reclaimprotocol.org`;
+- `hwmodel` is confidential hardware (`GCP_AMD_SEV`, `GCP_AMD_SEV_ES`,
+  `GCP_AMD_SEV_SNP` or `GCP_INTEL_TDX`);
 - `eat_nonce` contains `attestor_public_key:<signatures.attestorAddress>`;
 - `swname` is `CONFIDENTIAL_SPACE`, `dbgstat` is `disabled-since-boot`
   and `submods.confidential_space.support_attributes` contains `STABLE`
