@@ -11,11 +11,16 @@ const secretIdsRequested: string[] = []
 const attestedAddresses: string[] = []
 const logged: string[] = []
 
+// What Secret Manager answers for a secret id. The OPRF tests below swap it.
+let secretAnswer = (secretId: string): Uint8Array => (
+	new TextEncoder().encode(`value-of-${secretId}`)
+)
+
 mock.module('#src/server/tee/secret-manager.ts', {
 	namedExports: {
 		accessLatestSecret: async(_projectId: string, secretId: string) => {
 			secretIdsRequested.push(secretId)
-			return new TextEncoder().encode(`value-of-${secretId}`)
+			return secretAnswer(secretId)
 		}
 	}
 })
@@ -95,5 +100,63 @@ describe('TEE bootstrap: the signing key is created inside the enclave', () => {
 		assert.strictEqual(attestedAddresses.length, 2)
 		assert.notStrictEqual(attestedAddresses[1], attestedAddresses[0])
 		assert.ok(!secretIdsRequested.includes('attestor-signing-key'))
+	})
+})
+
+describe('TEE bootstrap: OPRF is optional', () => {
+	const OPRF_ENV = ['TOPRF_PUBLIC_KEY', 'TOPRF_SHARE_PRIVATE_KEY', 'TOPRF_SHARE_PUBLIC_KEY']
+
+	function clearOprf() {
+		for(const name of OPRF_ENV) {
+			delete process.env[name]
+		}
+	}
+
+	function grpcError(code: number) {
+		return Object.assign(new Error(`grpc status ${code}`), { code })
+	}
+
+	it('boots and attests without OPRF when none of the three secrets exists', async() => {
+		clearOprf()
+		secretAnswer = () => {
+			throw grpcError(5)
+		}
+
+		const before = attestedAddresses.length
+		await bootstrapTee()
+		assert.strictEqual(attestedAddresses.length, before + 1)
+		assert.strictEqual(attestedAddresses.at(-1), new Wallet(process.env.PRIVATE_KEY!).address)
+		for(const name of OPRF_ENV) {
+			assert.strictEqual(process.env[name], undefined, `${name} was set`)
+		}
+	})
+
+	it('refuses to boot when only some of the OPRF secrets exist, and sets none of them', async() => {
+		clearOprf()
+		secretAnswer = (secretId) => {
+			if(secretId === 'attestor-toprf-public') {
+				return new TextEncoder().encode('value-of-attestor-toprf-public')
+			}
+
+			throw grpcError(5)
+		}
+
+		const before = attestedAddresses.length
+		await assert.rejects(bootstrapTee(), /OPRF secrets are partly missing/)
+		assert.strictEqual(attestedAddresses.length, before)
+		for(const name of OPRF_ENV) {
+			assert.strictEqual(process.env[name], undefined, `${name} was set`)
+		}
+	})
+
+	it('refuses to boot when Secret Manager fails for any other reason', async() => {
+		clearOprf()
+		secretAnswer = () => {
+			throw grpcError(7)
+		}
+
+		const before = attestedAddresses.length
+		await assert.rejects(bootstrapTee(), (err: { code?: number }) => err.code === 7)
+		assert.strictEqual(attestedAddresses.length, before)
 	})
 })

@@ -19,11 +19,14 @@ set -e
 #   stop       fork addition: stop the VM now
 #   update     update the VM's image reference + tee-env metadata, restart
 #   status     show VM state + recent logs
+#   dns-check  fork addition: check that DOMAIN points at the static IP
 #
 # Usage:
 #   ./deploy/deploy.sh provision
-#   ./deploy/deploy.sh secrets
-#   ./deploy/deploy.sh create v1
+#   ./deploy/deploy.sh secrets            # fork: optional, OPRF only
+#   ./deploy/deploy.sh dns-check
+#   ./deploy/deploy.sh create v1          # a tag in REGISTRY, or
+#   ./deploy/deploy.sh create <image>@sha256:<digest>
 #   ./deploy/deploy.sh schedule
 #   ./deploy/deploy.sh start
 #   ./deploy/deploy.sh stop
@@ -65,6 +68,17 @@ log() { echo "[$(date '+%H:%M:%S')] $1"; }
 err() { echo "[ERROR] $1" >&2; exit 1; }
 
 cmd_provision() {
+    # Fork addition: turn on the APIs the steps below and the VM use, so a
+    # fresh project needs nothing done by hand first.
+    log "Enabling the APIs (Compute, Confidential Computing, Secret Manager, Logging, Artifact Registry)"
+    gcloud services enable \
+        compute.googleapis.com \
+        confidentialcomputing.googleapis.com \
+        secretmanager.googleapis.com \
+        logging.googleapis.com \
+        artifactregistry.googleapis.com \
+        --project="${PROJECT_ID}"
+
     log "Creating service account ${SERVICE_ACCOUNT}"
     gcloud iam service-accounts describe "${SERVICE_ACCOUNT}" --project="${PROJECT_ID}" >/dev/null 2>&1 \
         || gcloud iam service-accounts create "tee-attestor-sa" \
@@ -104,12 +118,25 @@ cmd_provision() {
     # gcr.io in this project is fronted by Artifact Registry, so the
     # right grant is artifactregistry.reader on the gcr.io repo (not the
     # legacy GCS bucket). The repo lives in location=us by default.
-    log "Granting roles/artifactregistry.reader on gcr.io (so launcher can pull)"
-    gcloud artifacts repositories add-iam-policy-binding gcr.io \
-        --location=us \
-        --member="serviceAccount:${SERVICE_ACCOUNT}" \
-        --role=roles/artifactregistry.reader \
-        --project="${PROJECT_ID}" >/dev/null
+    # Fork change: only when the image lives there. A project made after
+    # Container Registry closed has no gcr.io repo until one is created, so
+    # create it; an image pulled from elsewhere (a public registry, by
+    # digest) needs neither.
+    if [[ "${REGISTRY}" == gcr.io/* ]]; then
+        gcloud artifacts repositories describe gcr.io --location=us \
+            --project="${PROJECT_ID}" >/dev/null 2>&1 \
+            || gcloud artifacts repositories create gcr.io \
+                --repository-format=docker --location=us \
+                --project="${PROJECT_ID}"
+        log "Granting roles/artifactregistry.reader on gcr.io (so launcher can pull)"
+        gcloud artifacts repositories add-iam-policy-binding gcr.io \
+            --location=us \
+            --member="serviceAccount:${SERVICE_ACCOUNT}" \
+            --role=roles/artifactregistry.reader \
+            --project="${PROJECT_ID}" >/dev/null
+    else
+        log "REGISTRY is ${REGISTRY}, not gcr.io: no registry grant"
+    fi
 
     log "Reserving static external IP ${STATIC_IP_NAME} in ${REGION}"
     gcloud compute addresses describe "${STATIC_IP_NAME}" \
@@ -134,6 +161,12 @@ cmd_secrets() {
     # Fork change: no SIGNING_KEY. The attestor creates its signing key inside
     # the enclave at every boot and never reads one from Secret Manager.
     [[ -n "${SIGNING_KEY:-}" ]] && err "SIGNING_KEY is set, but this fork never uploads or reads a signing key; unset it"
+    # Fork change: OPRF is optional. With none of the three set there is
+    # nothing to upload, and the attestor serves claims without OPRF.
+    if [[ -z "${TOPRF_PUBLIC_KEY:-}${TOPRF_SHARE_PRIVATE_KEY:-}${TOPRF_SHARE_PUBLIC_KEY:-}" ]]; then
+        log "No TOPRF_* set: nothing uploaded, the attestor runs without OPRF"
+        return 0
+    fi
     [[ -z "${TOPRF_PUBLIC_KEY:-}" ]] && err "TOPRF_PUBLIC_KEY env var required"
     [[ -z "${TOPRF_SHARE_PRIVATE_KEY:-}" ]] && err "TOPRF_SHARE_PRIVATE_KEY env var required"
     [[ -z "${TOPRF_SHARE_PUBLIC_KEY:-}" ]] && err "TOPRF_SHARE_PUBLIC_KEY env var required"
@@ -172,14 +205,30 @@ tee-env-LOG_NAME=attestor-core
 EOF
 }
 
-cmd_create() {
-    local tag="${1:-v1}"
-    local image_ref="${REGISTRY}/attestor-core:${tag}"
+# Fork change: the image is either a tag in REGISTRY, resolved here to its
+# digest, or a full reference that already names its digest
+# (<image>@sha256:<64 hex>), for an image kept in another registry, such as
+# one built in public CI. Either way the VM is given a digest, never a tag.
+pinned_image() {
+    local ref="${1:-v1}"
+    if [[ "${ref}" == *@* ]]; then
+        [[ "${ref}" =~ ^[^@]+@sha256:[0-9a-f]{64}$ ]] \
+            || err "Not an image reference with a sha256 digest: ${ref}"
+        echo "${ref}"
+        return
+    fi
+    local image_ref="${REGISTRY}/attestor-core:${ref}"
     local digest
     digest=$(gcloud container images describe "${image_ref}" \
         --project="${PROJECT_ID}" --format='value(image_summary.digest)') \
         || err "Image ${image_ref} not found in registry"
-    local pinned="${REGISTRY}/attestor-core@${digest}"
+    [[ -n "${digest}" ]] || err "Image ${image_ref} not found in registry"
+    echo "${REGISTRY}/attestor-core@${digest}"
+}
+
+cmd_create() {
+    local pinned
+    pinned=$(pinned_image "${1:-v1}")
     log "Pinned image: ${pinned}"
 
     local meta
@@ -206,12 +255,8 @@ cmd_create() {
 }
 
 cmd_update() {
-    local tag="${1:-v1}"
-    local image_ref="${REGISTRY}/attestor-core:${tag}"
-    local digest
-    digest=$(gcloud container images describe "${image_ref}" \
-        --project="${PROJECT_ID}" --format='value(image_summary.digest)')
-    local pinned="${REGISTRY}/attestor-core@${digest}"
+    local pinned
+    pinned=$(pinned_image "${1:-v1}")
     log "Pinned image: ${pinned}"
 
     local meta
@@ -294,6 +339,24 @@ cmd_stop() {
     gcloud compute instances stop "${INSTANCE}" --zone="${ZONE}" --project="${PROJECT_ID}"
 }
 
+# Fork addition: check, before create, that the domain already points at
+# the reserved address. The first boot asks Let's Encrypt for a certificate,
+# and that fails while DNS points elsewhere (or through a proxy).
+cmd_dns_check() {
+    local ip found
+    ip=$(gcloud compute addresses describe "${STATIC_IP_NAME}" \
+        --region="${REGION}" --project="${PROJECT_ID}" --format='value(address)')
+    [[ -n "${ip}" ]] || err "No static IP ${STATIC_IP_NAME} in ${REGION} (run provision)"
+    found=$(python3 -c 'import socket, sys
+print(" ".join(sorted({a[4][0] for a in socket.getaddrinfo(sys.argv[1], 80, socket.AF_INET)})))' \
+        "${DOMAIN}" 2>/dev/null || true)
+    log "Static IP ${STATIC_IP_NAME}: ${ip}"
+    log "${DOMAIN} resolves to: ${found:-nothing}"
+    [[ "${found}" == "${ip}" ]] \
+        || err "${DOMAIN} must resolve to ${ip} alone before create (an A record, not proxied)"
+    log "DNS OK"
+}
+
 cmd_recreate() {
     local tag="${1:-v1}"
     log "Deleting ${INSTANCE} (image family is set at create time, so a switch needs delete+create)"
@@ -312,5 +375,6 @@ case "${1:-}" in
     start)     cmd_start ;;
     stop)      cmd_stop ;;
     status)    cmd_status ;;
-    *) echo "Usage: $0 {provision|secrets|create <tag>|schedule|start|stop|update <tag>|recreate <tag>|status}"; exit 1 ;;
+    dns-check) cmd_dns_check ;;
+    *) echo "Usage: $0 {provision|secrets|dns-check|create <tag or image@sha256:digest>|schedule|start|stop|update <tag or image@sha256:digest>|recreate <tag or image@sha256:digest>|status}"; exit 1 ;;
 esac

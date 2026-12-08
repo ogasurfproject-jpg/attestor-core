@@ -5,7 +5,8 @@ VM. The image runs the same code as the standalone deployment plus a TEE
 bootstrap that:
 
 - terminates TLS inside the enclave with a Let's Encrypt certificate;
-- pulls the signing key and OPRF share material from Secret Manager;
+- pulls the OPRF share material from Secret Manager (this fork: never a
+  signing key, which it creates in the enclave, and OPRF is optional);
 - attaches a GCP attestation JWT to every signed claim
   (`signatures.claimAttestation` on the wire);
 - streams logs to Cloud Logging.
@@ -39,6 +40,30 @@ This fork closes that:
 3. `deploy.sh` gains `schedule`, `start` and `stop`, to run the VM only
    between set hours. Each start is a new boot: a new key, a new
    attestation.
+4. OPRF is optional. `loadSecretsIntoEnv` leaves the three `TOPRF_*`
+   variables unset when none of their secrets exists, and the attestor then
+   serves claims without OPRF (`init` answers an empty `toprfPublicKey`, an
+   OPRF request is refused). Some of the three without the others, or any
+   other failure to read Secret Manager, stops the boot. Without OPRF the
+   operator puts no secret in at all; what Secret Manager then holds is
+   what the enclave writes itself (the TLS certificate and the ACME
+   account), and none of it bears on a claim's signature. `deploy.sh
+   secrets` uploads nothing when no `TOPRF_*` is set.
+5. `deploy/build.sh` builds for `linux/amd64` whatever the builder's own
+   platform (on an Apple silicon Mac, upstream's script would have made an
+   arm64 image, which Confidential Space cannot run), attaches no provenance
+   or SBOM attestation (the build is one image manifest, whose digest is
+   what the launcher pulls and the attestation names), with `--verify`
+   compares the second build before anything is pushed, checks after the
+   push that the registry names the digest it built, and takes `--no-push`
+   and `--out DIR` so that anyone can rebuild and compare the digest
+   without a registry.
+6. `deploy.sh create` and `update` also take a full reference
+   `<image>@sha256:<digest>`, for an image kept in another registry, such
+   as one built in public CI; `provision` turns on the APIs it needs and
+   creates the `gcr.io` repository when the image lives there; `dns-check`
+   checks that the domain points at the static IP before the first boot
+   asks Let's Encrypt for a certificate.
 
 With these, a verifier that accepts a claim should require all of:
 
@@ -104,13 +129,18 @@ cp deploy/build.env.example deploy/build.env
 # at it BEFORE creating the VM, otherwise the first ACME order fails
 # and the VM logs the failure (recoverable: see "First-boot recovery").
 
-# 3. Generate the OPRF keys locally and upload them to Secret Manager.
-#    (This fork: no signing key. The attestor creates it in the enclave.)
+# 3. Only if the attestor is to serve OPRF: generate the OPRF keys
+#    locally and upload them to Secret Manager. (This fork: no signing key,
+#    the attestor creates it in the enclave; and without these three the
+#    attestor runs without OPRF, so skip this step if you do not need it.)
 eval "$(npm run --silent generate:toprf-keys 2>&1 | grep -E '^(TOPRF|TOPRF_SHARE)')"
 TOPRF_PUBLIC_KEY="${TOPRF_PUBLIC_KEY}" \
 TOPRF_SHARE_PRIVATE_KEY="${TOPRF_SHARE_PRIVATE_KEY}" \
 TOPRF_SHARE_PUBLIC_KEY="${TOPRF_SHARE_PUBLIC_KEY}" \
     ./deploy/deploy.sh secrets
+
+# 4. (this fork) Before creating the VM, check the DNS A record.
+./deploy/deploy.sh dns-check
 ```
 
 ## Build & push the image
@@ -121,17 +151,27 @@ the registry, which is what the GCP attestation pins via
 `submods.container.image_digest`.
 
 ```bash
-# Build, push, and verify reproducibility:
+# Build twice, compare, then push (nothing is pushed on a mismatch):
 ./deploy/build.sh v1 --verify
 
 # Output ends with:
-#   Image: gcr.io/${PROJECT_ID}/attestor-core:v1
+#   Result:  MATCH (bit-for-bit reproducible)
+#   ...
+#   Image:  gcr.io/${PROJECT_ID}/attestor-core:v1
 #   Digest: sha256:...
-#   Result: MATCH (bit-for-bit reproducible)
 ```
 
 Customers can rebuild from the same git commit and confirm the digest
-matches what you've deployed.
+matches what you've deployed, without pushing anywhere:
+
+```bash
+./deploy/build.sh v1 <commit> --verify --no-push --out /tmp/attestor-image
+cat /tmp/attestor-image/digest
+```
+
+(this fork) An image built and pushed elsewhere, for example by public CI,
+can be deployed by its digest: `./deploy/deploy.sh create
+<image>@sha256:<digest>`.
 
 ## Create the VM
 
@@ -225,7 +265,9 @@ if (got !== expected) throw new Error('attestation does not match signer')
    `PRIVATE_KEY`; then `loadSecretsIntoEnv` fetches
    `attestor-toprf-share-private`, `attestor-toprf-share-public`,
    `attestor-toprf-public` from Secret Manager and populates
-   `process.env` so the existing `getEnvVariable` consumers see them.
+   `process.env` so the existing `getEnvVariable` consumers see them
+   (this fork: when none of the three exists, it leaves them unset and the
+   attestor runs without OPRF; some without the others stops the boot).
 3. `bootstrapCertificate` — tries `attestor-tls-cert-<domain>` first;
    if absent or within 14 days of expiry, runs ACME HTTP-01 against
    `ACME_DIRECTORY_URL` (port 80 bound only for the order, then
