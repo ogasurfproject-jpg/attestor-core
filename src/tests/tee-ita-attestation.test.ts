@@ -124,7 +124,8 @@ describe('TEE attestation: Intel Trust Authority beside Google', () => {
 		assert.strictEqual(r.headers['content-type'], 'application/json')
 		assert.strictEqual(r.headers['cache-control'], 'no-store')
 		const body = JSON.parse(r.body)
-		assert.deepStrictEqual(Object.keys(body).sort(), ['gcp', 'ita'])
+		// the raw evidence was added beside the tokens (tee-evidence.test.ts); gcp and ita are unchanged
+		assert.deepStrictEqual(Object.keys(body).sort(), ['evidence', 'evidence_error', 'gcp', 'ita'])
 		assert.match(body.gcp, /^gcp\./)
 		assert.strictEqual(body.ita, 'ita.header.payload.signature')
 

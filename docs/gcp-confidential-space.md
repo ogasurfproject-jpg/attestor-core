@@ -107,6 +107,24 @@ the host from reading or changing it. On TDX the attestor can also carry a
 token from Intel Trust Authority (below): a verifier that requires both tokens
 is misled only if Google's verifier and Intel's both are.
 
+## Raw attestation evidence (this fork)
+
+Beside the tokens, the attestor asks the launcher for the raw evidence at
+`/v1/evidence` (go-tpm-tools, `launcher/teeserver`), with the challenge made
+from the tokens' nonces: their UTF-8 bytes joined by one line feed. On Intel
+TDX the launcher answers with the TD quote, the CCEL boot event log and its own
+CEL launch event log, and the quote's report data holds the launcher's
+`ComputeNonce(challenge, no extra data)`. With these, anyone can check the
+quote against Intel's root and replay the logs without asking Google's or
+Intel's verifier service. The attestor serves the evidence as it came in the
+same `GET /tee/attestations`, as `"evidence"`, and `"evidence_error"`
+(`{"status", "reason"}`) when the launcher gave none. The launcher serves
+`/v1/evidence` only when Google has enabled the experiment
+`EnableAttestationEvidence` for the image; otherwise it answers 500
+`attestation evidence is disabled`, and the tokens are served as before. The
+launcher's `/v1/keys:getEndorsement` and `/v1/hostAttestation` answer only in
+its BC mode (403 otherwise), so the attestor does not ask them.
+
 ## Intel Trust Authority (this fork)
 
 On Intel TDX the attestor also asks the Confidential Space launcher for a
