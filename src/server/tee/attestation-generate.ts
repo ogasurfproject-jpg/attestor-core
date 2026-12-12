@@ -12,8 +12,20 @@ const LAUNCHER_TOKEN_PATH = '/v1/token'
  * answers here only on Intel TDX, when the VM was started with the metadata
  * ita-region and ita-api-key; otherwise it refuses, and the attestor serves
  * Google's token alone.
+ *
+ * One boot has one verifier. A launcher started with that metadata makes
+ * Intel's client and no client for Google (go-tpm-tools, launcher/start.go),
+ * so on such a boot /v1/token answers 500 with the sentence below and only
+ * this path gives a token. The attestor then serves Intel's token alone.
  */
 const LAUNCHER_ITA_TOKEN_PATH = '/v1/intel/token'
+/**
+ * Fork addition: what the launcher says on /v1/token when it has no client
+ * for Google's verifier (go-tpm-tools, launcher/teeserver/tee_server.go).
+ * Only this reason lets a boot go on without Google's token; any other
+ * failure of /v1/token stops the attestor as before.
+ */
+const LAUNCHER_NO_GCA_REASON = 'no GCA verifier client present'
 const LAUNCHER_AUDIENCE = 'https://reclaimprotocol.org'
 /**
  * Fork addition: the launcher's path for the raw attestation evidence (on
@@ -38,6 +50,7 @@ const REFRESH_INTERVAL_MS = 4 * 60 * 1000
 
 let cachedJwt: Uint8Array | undefined
 let cachedAt = 0
+let lastGcpError: string | undefined
 let cachedItaJwt: Uint8Array | undefined
 let cachedItaAt = 0
 let lastItaError: string | undefined
@@ -234,18 +247,42 @@ async function refresh(): Promise<void> {
 		nonces.push(`attestor_cert_hash:${certHash}`)
 	}
 
-	cachedJwt = await generateAttestationJwt(
-		nonces,
-		{ socketPath: launcherSocketPath }
-	)
-	cachedAt = Date.now()
-	LOGGER.info(
-		{ bytes: cachedJwt.length, nonces: nonces.length },
-		'tee: refreshed gcp attestation'
-	)
+	// Fork addition: a launcher started for Intel Trust Authority has no client
+	// for Google's verifier and says so. That one reason is kept and the boot
+	// goes on to Intel's token; every other failure stops here as before.
+	let gcpMissing: string | undefined
+	try {
+		cachedJwt = await generateAttestationJwt(
+			nonces,
+			{ socketPath: launcherSocketPath }
+		)
+		cachedAt = Date.now()
+		lastGcpError = undefined
+		LOGGER.info(
+			{ bytes: cachedJwt.length, nonces: nonces.length },
+			'tee: refreshed gcp attestation'
+		)
+	} catch(err) {
+		const reason = err instanceof Error ? err.message : String(err)
+		if(!reason.includes(LAUNCHER_NO_GCA_REASON)) {
+			throw err
+		}
+
+		gcpMissing = reason
+		cachedJwt = undefined
+		cachedAt = 0
+		if(reason !== lastGcpError) {
+			lastGcpError = reason
+			LOGGER.warn(
+				{ reason },
+				'tee: no gcp attestation (this launcher was started for Intel Trust Authority and has no client for Google\'s verifier)'
+			)
+		}
+	}
 
 	// Fork addition: the same nonces, verified by Intel Trust Authority. A
 	// failure here never stops Google's token; it is logged once per new reason.
+	let itaFresh = false
 	try {
 		cachedItaJwt = await generateAttestationJwt(
 			nonces,
@@ -257,6 +294,7 @@ async function refresh(): Promise<void> {
 		)
 		cachedItaAt = Date.now()
 		lastItaError = undefined
+		itaFresh = true
 		LOGGER.info(
 			{ bytes: cachedItaJwt.length, nonces: nonces.length },
 			'tee: refreshed ita attestation'
@@ -270,6 +308,14 @@ async function refresh(): Promise<void> {
 				'tee: no ita attestation (Intel Trust Authority needs Intel TDX and the metadata ita-region and ita-api-key)'
 			)
 		}
+	}
+
+	// Fork addition: a boot with no token from either verifier attests nothing,
+	// so it stops, as a boot without Google's token always did.
+	if(gcpMissing && !itaFresh) {
+		throw new Error(
+			`no attestation token from either verifier: gcp: ${gcpMissing}; ita: ${lastItaError ?? 'unknown'}`
+		)
 	}
 
 	// Fork addition: the raw evidence under the same nonces. A failure never
@@ -329,6 +375,7 @@ export function stopAttestationRefresh(): void {
 	context = undefined
 	cachedJwt = undefined
 	cachedAt = 0
+	lastGcpError = undefined
 	cachedItaJwt = undefined
 	cachedItaAt = 0
 	lastItaError = undefined
@@ -385,23 +432,25 @@ export function getCachedEvidence(): unknown | undefined {
 
 /**
  * Fork addition: the body of GET /tee/attestations, the tokens of this boot
- * as the launcher returned them: {"gcp": "<Google's JWT>", "ita": "<Intel's
- * JWT>" or null, "evidence": <the launcher's raw evidence> or null,
- * "evidence_error": {"status", "reason"} or null}. The tokens name the signing
- * key in their nonces; the evidence's challenge is those nonces joined by a
- * line feed. Undefined until Google's token exists (not in an enclave, or
- * before the first refresh).
+ * as the launcher returned them: {"gcp": "<Google's JWT>" or null, "ita":
+ * "<Intel's JWT>" or null, "evidence": <the launcher's raw evidence> or null,
+ * "evidence_error": {"status", "reason"} or null}. One of gcp and ita is
+ * always a token: gcp is null on a boot whose launcher was started for Intel
+ * Trust Authority, ita is null on every other boot. The tokens name the
+ * signing key in their nonces; the evidence's challenge is those nonces
+ * joined by a line feed. Undefined until a token exists (not in an enclave,
+ * or before the first refresh).
  */
 export function teeAttestationsJson(): string | undefined {
 	const gcp = getCachedAttestationJwt()
-	if(!gcp) {
+	const ita = getCachedItaJwt()
+	if(!gcp && !ita) {
 		return undefined
 	}
 
-	const ita = getCachedItaJwt()
 	const evidence = getCachedEvidence()
 	return JSON.stringify({
-		gcp: Buffer.from(gcp).toString('utf8'),
+		gcp: gcp ? Buffer.from(gcp).toString('utf8') : null,
 		ita: ita ? Buffer.from(ita).toString('utf8') : null,
 		evidence: evidence ?? null,
 		// eslint-disable-next-line camelcase
@@ -413,6 +462,11 @@ export function teeAttestationsJson(): string | undefined {
  * Returns an AttestationReport ready to embed in a claim response, or
  * undefined when no attestation is available (i.e. attestor is not running
  * inside a TEE, or the refresh loop has not produced one yet).
+ *
+ * Fork addition: the report is Google's token and nothing else, so a boot
+ * started for Intel Trust Authority returns undefined here too. Its claims
+ * carry no report; Intel's token for the same signing key is served at
+ * GET /tee/attestations.
  */
 export function makeClaimAttestation(): AttestationReport | undefined {
 	const report = getCachedAttestationJwt()

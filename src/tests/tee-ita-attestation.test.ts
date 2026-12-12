@@ -27,7 +27,11 @@ type Seen = { path: string, body: { audience: string, token_type: string, nonces
 const ADDRESS = '0x00000000000000000000000000000000000000aa'
 const CERT_HASH = 'ab'.repeat(32)
 
-function fakeLauncher(socketPath: string, itaAnswers: () => { status: number, body: string }) {
+function fakeLauncher(
+	socketPath: string,
+	itaAnswers: () => { status: number, body: string },
+	gcpAnswers: () => { status: number, body: string } | undefined = () => undefined
+) {
 	const seen: Seen[] = []
 	const server = createHttpServer((req, res) => {
 		const chunks: Buffer[] = []
@@ -42,6 +46,13 @@ function fakeLauncher(socketPath: string, itaAnswers: () => { status: number, bo
 			}
 
 			if(req.url === '/v1/token') {
+				const g = gcpAnswers()
+				if(g) {
+					res.statusCode = g.status
+					res.end(g.body)
+					return
+				}
+
 				res.statusCode = 200
 				res.end(`gcp.${Buffer.from(JSON.stringify(body)).toString('base64url')}.sig`)
 				return
@@ -160,5 +171,90 @@ describe('TEE attestation: Intel Trust Authority beside Google', () => {
 		assert.strictEqual(JSON.parse(teeAttestationsJson()!).ita, 'ita.header.payload.signature')
 		stopAttestationRefresh()
 		assert.strictEqual(teeAttestationsJson(), undefined, 'stopping forgets both tokens')
+	})
+})
+
+// One boot has one verifier: a launcher started with Intel's metadata has no
+// client for Google's verifier and answers /v1/token with 500 and the sentence
+// below (go-tpm-tools, launcher/teeserver/tee_server.go). The attestor must
+// start on Intel's token alone, and must still stop on any other failure.
+describe('TEE attestation: a boot started for Intel Trust Authority', () => {
+	const NO_GCA = 'no GCA verifier client present, please try rebooting your VM'
+	const NO_ITA = 'no ITA verifier client present - ensure ITA Region and Key are defined in metadata'
+	const dir = mkdtempSync(join(tmpdir(), 'fake-launcher-ita-'))
+	const socketPath = join(dir, 'teeserver.sock')
+	let gcp: { status: number, body: string } | undefined
+	let itaStatus = 200
+	const launcher = fakeLauncher(
+		socketPath,
+		() => (itaStatus === 200 ? { status: 200, body: 'ita.header.payload.signature' } : { status: 500, body: NO_ITA }),
+		() => gcp
+	)
+	const port = getRandomPort()
+	let server: Awaited<ReturnType<typeof createServer>>
+	const ctx = { attestorAddress: ADDRESS, tlsCertSha256Hex: () => CERT_HASH }
+
+	before(async() => {
+		await launcher.listening
+		server = await createServer(port)
+	})
+
+	after(() => {
+		stopAttestationRefresh()
+		launcher.server.close()
+		server.close()
+	})
+
+	it('starts on Intel\'s token alone, with the same nonces, and serves gcp null', async() => {
+		gcp = { status: 500, body: NO_GCA }
+		itaStatus = 200
+		await startAttestationRefresh(ctx, { socketPath })
+		const gcpReq = launcher.seen.find((s) => s.path === '/v1/token')!
+		const itaReq = launcher.seen.find((s) => s.path === '/v1/intel/token')!
+		assert.ok(gcpReq && itaReq, 'both paths were asked')
+		assert.deepStrictEqual(itaReq.body.nonces, [`attestor_public_key:${ADDRESS}`, `attestor_cert_hash:${CERT_HASH}`])
+
+		const r = await get(port, TEE_ATTESTATIONS_PATHNAME)
+		assert.strictEqual(r.status, 200)
+		const body = JSON.parse(r.body)
+		assert.deepStrictEqual(Object.keys(body).sort(), ['evidence', 'evidence_error', 'gcp', 'ita'])
+		assert.strictEqual(body.gcp, null)
+		assert.strictEqual(body.ita, 'ita.header.payload.signature')
+		// the claim report is Google's token and nothing else
+		assert.strictEqual(makeClaimAttestation(), undefined)
+	})
+
+	it('stops when neither verifier gives a token', async() => {
+		stopAttestationRefresh()
+		gcp = { status: 500, body: NO_GCA }
+		itaStatus = 500
+		await assert.rejects(
+			startAttestationRefresh(ctx, { socketPath }),
+			/no attestation token from either verifier/
+		)
+		assert.strictEqual(teeAttestationsJson(), undefined)
+		assert.strictEqual((await get(port, TEE_ATTESTATIONS_PATHNAME)).status, 404)
+	})
+
+	it('still stops on any other failure of Google\'s path, even with Intel\'s token there', async() => {
+		stopAttestationRefresh()
+		gcp = { status: 500, body: 'failed to retrieve attestation service token' }
+		itaStatus = 200
+		await assert.rejects(
+			startAttestationRefresh(ctx, { socketPath }),
+			/launcher returned 500: failed to retrieve attestation service token/
+		)
+		assert.strictEqual(teeAttestationsJson(), undefined)
+	})
+
+	it('serves both again on a boot with Google\'s verifier', async() => {
+		stopAttestationRefresh()
+		gcp = undefined
+		itaStatus = 500
+		await startAttestationRefresh(ctx, { socketPath })
+		const body = JSON.parse(teeAttestationsJson()!)
+		assert.match(body.gcp, /^gcp\./)
+		assert.strictEqual(body.ita, null)
+		assert.strictEqual(makeClaimAttestation()!.type, 'gcp')
 	})
 })
